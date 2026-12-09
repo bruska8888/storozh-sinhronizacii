@@ -391,11 +391,18 @@ let LABEL = "com.anton.storozh-sinhronizacii"
 // (Developer ID / Apple Development), а с самоподписанной и временной — «spawn failed / CODESIGNING».
 // Schedule = plain LaunchAgent written by the app (SMAppService agents need an Apple-issued signature).
 let agent = SMAppService.agent(plistName: "\(LABEL).plist")   // только чтобы снять запись 1.1–1.2
-let plistURL = home.appendingPathComponent("Library/LaunchAgents/\(LABEL).plist")
+// 1.8.1: у задачи своё имя, не как у записи SMAppService 1.1–1.2. С одинаковым именем macOS
+// (фоновые объекты, BTM) снова включала старую запись, и после перезагрузки запускал её smd —
+// «spawn failed», сторож молчал до ручного перезапуска.
+// 1.8.1: the job label differs from the 1.1–1.2 SMAppService record. With the same label macOS re-enabled
+// that record and after a reboot smd launched it instead — "spawn failed", the watchdog stayed dead.
+let JOB_LABEL = "\(LABEL).check"
+let plistURL = home.appendingPathComponent("Library/LaunchAgents/\(JOB_LABEL).plist")
+let oldPlistURL = home.appendingPathComponent("Library/LaunchAgents/\(LABEL).plist")   // 1.3–1.8
 let domain = "gui/\(getuid())"
 
 func isScheduled() -> Bool {
-    FileManager.default.fileExists(atPath: plistURL.path) && run("/bin/launchctl", ["print", "\(domain)/\(LABEL)"]) == 0
+    FileManager.default.fileExists(atPath: plistURL.path) && run("/bin/launchctl", ["print", "\(domain)/\(JOB_LABEL)"]) == 0
 }
 
 struct ScheduleError: Error, LocalizedError {
@@ -403,34 +410,64 @@ struct ScheduleError: Error, LocalizedError {
     var errorDescription: String? { msg }
 }
 
-func schedule() throws {
-    if agent.status == .enabled || agent.status == .requiresApproval { try? agent.unregister() }
-    run("/bin/launchctl", ["bootout", "\(domain)/\(LABEL)"])
+func schedule(load: Bool = true) throws {
+    try? agent.unregister()   // всегда: статус старой записи macOS сообщает неверно / always: its status is unreliable
+    run("/bin/launchctl", ["bootout", "\(domain)/\(JOB_LABEL)"])
     guard let exe = Bundle.main.executablePath else { throw ScheduleError(msg: "no executable path") }
     let job: [String: Any] = [
-        "Label": LABEL,
+        "Label": JOB_LABEL,
         "ProgramArguments": [exe, "--check"],
         "EnvironmentVariables": ["STOROZH_MODE": "check"],
         "RunAtLoad": true,
         "StartInterval": 600,
         "ProcessType": "Background",
         "LowPriorityIO": true,
-        "AssociatedBundleIdentifiers": [LABEL],
+        "AssociatedBundleIdentifiers": [LABEL],   // в «Объектах входа» показывается как «Сторож синхронизации»
     ]
     try FileManager.default.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
     let data = try PropertyListSerialization.data(fromPropertyList: job, format: .xml, options: 0)
     try data.write(to: plistURL)
+    // Изнутри фоновой задачи launchctl bootstrap отвечает «готово», но задача пропадает (проверено 09.12.2026):
+    // тогда только кладём файл — launchd подхватит его при следующем входе, до того проверяет старая задача.
+    // From inside a background job bootstrap reports success but the job vanishes (tested): then only write the
+    // file — launchd loads it at next login; until then the old job keeps checking.
+    if !load { removeOldJob(); return }
     for attempt in 0..<5 {
-        if run("/bin/launchctl", ["bootstrap", domain, plistURL.path]) == 0 { return }
+        if run("/bin/launchctl", ["bootstrap", domain, plistURL.path]) == 0 {
+            removeOldJob()
+            return
+        }
         Thread.sleep(forTimeInterval: 0.5 * Double(attempt + 1))
     }
     throw ScheduleError(msg: "launchctl bootstrap failed")
 }
 
+// Задача 1.3–1.8 под старым именем. Файл удаляется всегда; из launchd выгружается, только если
+// мы не внутри неё — иначе она проверяет до перезагрузки, потом её место занимает новая.
+// The 1.3–1.8 job under the old label. Its file is always removed; it is unloaded only when we do not run
+// inside it — otherwise it keeps checking until reboot, then the new job takes over.
+let runningFromOldJob = env["XPC_SERVICE_NAME"] == LABEL
+func removeOldJob() {
+    try? FileManager.default.removeItem(at: oldPlistURL)
+    if !runningFromOldJob { run("/bin/launchctl", ["bootout", "\(domain)/\(LABEL)"]) }
+}
+
+// После автообновления с 1.8 и раньше проверку запускает старая задача — переносим на новое имя.
+// After an auto-update from 1.8 or older the check runs from the old job — move it to the new label.
+func migrateScheduleIfNeeded() {
+    guard FileManager.default.fileExists(atPath: oldPlistURL.path) else { return }
+    do {
+        try schedule(load: !runningFromOldJob)
+    } catch {
+        log(L("расписание: не удалось перенести — \(error)", "schedule: migration failed — \(error)"))
+    }
+}
+
 func unschedule() {
-    run("/bin/launchctl", ["bootout", "\(domain)/\(LABEL)"])
+    run("/bin/launchctl", ["bootout", "\(domain)/\(JOB_LABEL)"])
     try? FileManager.default.trashItem(at: plistURL, resultingItemURL: nil)
     try? agent.unregister()
+    removeOldJob()
 }
 
 // Галочки «следить за …» / watch checkboxes
@@ -509,7 +546,8 @@ func runInstaller() {
 
     // Расписание переписывается при каждом открытии: после обновления или переноса путь мог смениться
     // Rewrite the schedule on every open (the app path may have changed after an update)
-    let wasInstalled = FileManager.default.fileExists(atPath: plistURL.path) || agent.status == .enabled
+    let wasInstalled = FileManager.default.fileExists(atPath: plistURL.path)
+        || FileManager.default.fileExists(atPath: oldPlistURL.path) || agent.status == .enabled
     do { try schedule() } catch {
         log(L("установка: не удалось поставить на расписание — \(error)", "install: could not schedule — \(error)"))
         alert(title, L("Не удалось поставить сторожа на расписание: ", "Could not schedule the watchdog: ") + error.localizedDescription)
@@ -578,4 +616,7 @@ if CommandLine.arguments.contains("--status") {   // диагностика / di
 
 let checkMode = CommandLine.arguments.contains("--check") || env["STOROZH_MODE"] == "check"
     || env["FAKE_OneDrive"] != nil || env["FAKE_Dropbox"] != nil || env["STOROZH_VERBOSE"] != nil
-if checkMode { runCheck() } else { runInstaller() }
+if checkMode {
+    runCheck()
+    if env["FAKE_OneDrive"] == nil && env["FAKE_Dropbox"] == nil { migrateScheduleIfNeeded() }
+} else { runInstaller() }

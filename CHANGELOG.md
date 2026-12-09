@@ -2,6 +2,9 @@
 
 **English** | [Русский](CHANGELOG.ru.md)
 
+## 1.8.1 (Mac) — 2026-12-09
+- Fixed: after a Mac restart the watchdog could stop running until it was opened again. The schedule now has its own name; existing installs switch to it automatically after the update (the old schedule keeps working until the next restart).
+
 ## 1.8 (Mac) / 1.6.0 (Windows) — 2026-11-19
 - If OneDrive or Dropbox shows a status the watchdog does not recognize (for example after a client update), it now sends one notification instead of silently ignoring it.
 - If the client's icon is hidden for ~30 minutes, one notification explains that hangs cannot be detected (relaunching a closed client still works).
